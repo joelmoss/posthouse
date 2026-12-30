@@ -751,7 +751,7 @@ public final class Session {
             self.status = status
             // The server took the tokens, so they are from after the loss. Only the first time: a
             // later loss may be on the disk before this hears of it.
-            if startedWithLoss, status == .idle {
+            if startedWithLoss, status == .idle || status == .connecting {
                 startedWithLoss = false
                 keepLoss(nil)
             }

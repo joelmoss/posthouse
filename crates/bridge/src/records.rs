@@ -1396,9 +1396,12 @@ impl From<engine_bodies::Part> for Part {
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum SyncStatus {
-    /// Up to date, as far as the engine knows.
+    /// Up to date, and new mail would be heard of.
     Idle,
     Syncing,
+    /// All is synced, but the live connection is down, so new mail wouldn't be heard of. The engine
+    /// keeps trying to open it.
+    Connecting,
     /// No answer, or the server is busy; the engine tries again then.
     Offline {
         retry_at: SystemTime,
@@ -1420,6 +1423,7 @@ impl From<eng::SyncStatus> for SyncStatus {
         match status {
             eng::SyncStatus::Idle => SyncStatus::Idle,
             eng::SyncStatus::Syncing => SyncStatus::Syncing,
+            eng::SyncStatus::Connecting => SyncStatus::Connecting,
             eng::SyncStatus::Offline { retry_at } => SyncStatus::Offline { retry_at },
             eng::SyncStatus::DraftsWaiting { retry_at } => SyncStatus::DraftsWaiting { retry_at },
             eng::SyncStatus::UpgradeRequired => SyncStatus::UpgradeRequired,

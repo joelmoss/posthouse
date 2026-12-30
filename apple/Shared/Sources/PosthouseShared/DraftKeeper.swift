@@ -451,7 +451,7 @@ public final class DraftKeeper {
         case .offline: "It will be sent once you’re back online"
         case .upgradeRequired: "It will be sent once you update Posthouse"
         case .draftsWaiting, .failing: "It’s waiting to be sent"
-        case .idle, .syncing, nil: "Sending message"
+        case .idle, .syncing, .connecting, nil: "Sending message"
         }
     }
 

@@ -1056,6 +1056,9 @@ The engine acts on each problem's `type`:
 | `429` on a sign-in | `Auth` fails with `TryLater { retry_at }` |
 | `400`, an unreadable answer | Logs an error; status `Failing`; waits until woken |
 
+The live connection tries more often than this while the server can't be reached: see
+[Live](#live).
+
 Each backoff wait is shortened by up to half at random, so Devices don't
 retry in step. `Retry-After` is followed as given, up to a day. A longer
 value counts as a day. When several Mailboxes fail in one pass, the loop
@@ -1069,10 +1072,17 @@ The `Observer` hears:
   out from each Thread a write touched, the Views it was in before and after,
   so a Thread whose row changes is named in every View that shows it. A page
   that changes nothing names none.
-- `status(status)`: `Idle`, `Syncing`, `Offline { retry_at }`,
+- `status(status)`: `Idle`, `Syncing`, `Connecting`, `Offline { retry_at }`,
   `DraftsWaiting { retry_at }`, `UpgradeRequired` or `Failing { reason }`.
   `DraftsWaiting` is for when only the save of a draft fails: mail and every
-  other change still sync, so it isn't `Offline`.
+  other change still sync, so it isn't `Offline`. The same status isn't told twice in a row.
+- **`Idle` means that new mail would be heard of.** When all is synced but the
+  [live connection](#live) has been down for 2 seconds, the status is `Connecting`, or `Offline` with
+  the time of the next try once a try hasn't reached the server. If the last request since the
+  connection went down was answered, it stays `Connecting`: some networks block only WebSockets.
+  `Idle` comes back once the connection is open and the sync that follows has worked. Every other
+  status is shown whatever the live connection does. A `Transport` with no live connection has
+  `Idle` as soon as all is synced. The code is in `crates/engine/src/status.rs`.
 - `uploads_changed()`: a [large upload](#uploading-a-large-draft) got further, or ended.
 - `downloads_changed()`: the download of an [attachment](#attachments-of-a-message) began, got
   further or ended.
@@ -1346,8 +1356,13 @@ Nudges wake the loop. The code is in `crates/engine/src/sync/live.rs`.
   loop signs out once the live connection has closed, with no further request.
 - **Close `1000`, `1001` or `1012`, or a lost connection**, reconnects after
   the backoff in [Errors and backoff](#errors-and-backoff): 1 second, then
-  doubling up to 5 minutes while tries fail. A `429` or `503` waits for its
-  `Retry-After`.
+  doubling. A `429` or `503` waits for its `Retry-After`.
+- **While the server can't be reached**, with no answer or a `5xx` with no `Retry-After`, those waits
+  double only up to 10 seconds for the first 10 minutes, then up to 1 minute. Nothing else says that
+  the server is back, so this is how soon mail comes after an outage. The 10 minutes are by the wall
+  clock, from when the connection was lost, or first couldn't open, until a socket proves itself
+  (below). After any other failure, or a socket that didn't prove itself, the waits double up to 5
+  minutes.
 - **A socket proves itself** when it hears a ping or a Nudge, or stays open
   for 30 seconds. Only that resets the backoff. A socket that opens and
   closes at once counts as a failed try, so it can't reconnect, and fetch

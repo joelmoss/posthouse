@@ -160,7 +160,8 @@ public final class MessageAttachments {
         defer { observe() }
         // Back online, so it can be had again.
         switch session.status {
-        case .idle, .draftsWaiting: problems = problems.filter { $0.value != .offline }
+        case .idle, .connecting, .draftsWaiting:
+            problems = problems.filter { $0.value != .offline }
         case .syncing, .offline, .upgradeRequired, .failing: break
         }
         onChange?()

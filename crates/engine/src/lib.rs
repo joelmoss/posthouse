@@ -12,6 +12,7 @@ pub mod lost_changes;
 pub(crate) mod markup;
 pub(crate) mod quote;
 pub mod sanitise;
+pub(crate) mod status;
 pub mod store;
 pub(crate) mod stylesheets;
 pub mod sync;

@@ -3,18 +3,19 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use posthouse_protocol::Nudge;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::backoff;
 use super::client::{Failure, Session};
 use super::mailbox;
 use super::transport::{LiveEvent, LiveSocket};
-use crate::engine::{Clock, Ending, Jitter, LONGEST_RETRY, sleep_by_wall_clock};
+use super::{backoff, backoff_up_to};
+use crate::engine::{Clock, Ending, Jitter, LONGEST_RETRY, sleep_by_wall_clock, time_after};
+use crate::status::Status;
 use crate::store::Store;
 
 /// How long the engine waits to hear anything, a ping included, before it
@@ -53,10 +54,22 @@ pub(crate) trait Loop: Send + Sync {
 /// first. One that has proved itself resets the backoff.
 const PROVEN_AFTER: Duration = Duration::from_secs(30);
 
+/// The longest wait between tries while the server can't be reached, so that mail comes soon after
+/// it is back: nothing else says that it is.
+const LONGEST_WAIT_AT_FIRST: Duration = Duration::from_secs(10);
+
+/// How long an outage goes on before the tries come less often.
+const LONG_OUTAGE: Duration = Duration::from_secs(10 * 60);
+
+/// The longest wait between tries in an outage longer than that.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
 /// One run's live connection.
 pub(crate) struct Live<'a> {
     pub(crate) session: Arc<Session>,
     pub(crate) sync: &'a dyn Loop,
+    /// Hears when the connection goes down, can't open and opens.
+    pub(crate) status: &'a Status,
     pub(crate) jitter: Jitter,
     /// Set when the run stops.
     pub(crate) stopping: &'a AtomicBool,
@@ -96,7 +109,27 @@ enum Ended {
     Silent,
 }
 
+/// The tries to reconnect that have come to nothing so far.
+#[derive(Default)]
+struct Tries {
+    /// How many, for the backoff. A socket that proves itself resets it, as does the network
+    /// coming back.
+    attempt: u32,
+    /// When the live connection was lost, or first couldn't open, by the wall clock, which goes on
+    /// while the Mac sleeps. Only a socket that proves itself ends it.
+    out_since: Option<SystemTime>,
+}
+
 impl Live<'_> {
+    /// Keeps the live connection open until the run stops, and has the app told while it is down.
+    pub(crate) async fn run(self) {
+        self.status.live_begins();
+        tokio::select! {
+            () = self.keep_open() => {}
+            never = self.status.watch() => match never {},
+        }
+    }
+
     /// Keeps the live connection open until the run stops, reconnecting as
     /// the spec says. A refresh is never cut short by a stop, since a new
     /// pair the server has issued must reach the `TokenStore`.
@@ -104,8 +137,8 @@ impl Live<'_> {
     /// The backoff counts every socket that ends before it has proved
     /// itself, so one that opens and closes at once can't reconnect in a
     /// tight loop.
-    pub(crate) async fn run(self) {
-        let mut attempt: u32 = 0;
+    async fn keep_open(&self) {
+        let mut tries = Tries::default();
         let mut wait = None;
         let mut first = true;
         loop {
@@ -113,7 +146,7 @@ impl Live<'_> {
                 tokio::select! {
                     biased;
                     () = self.stop.notified() => return,
-                    () = self.retry.notified() => attempt = 0,
+                    () = self.retry.notified() => tries.attempt = 0,
                     () = sleep_by_wall_clock(wait, &self.clock, self.woken) => {}
                 }
             }
@@ -126,34 +159,44 @@ impl Live<'_> {
             }
             let (socket, token) = match opened {
                 Opened::Socket(socket, token) => (socket, token),
-                Opened::Unavailable | Opened::Stopped => return,
+                Opened::Unavailable => {
+                    self.status.live_unavailable();
+                    return;
+                }
+                Opened::Stopped => return,
                 Opened::Failed(failure) => {
-                    wait = Some(self.failed(failure, &mut attempt));
+                    wait = Some(self.failed(failure, &mut tries));
                     continue;
                 }
             };
             tracing::info!("live connection open");
+            // Before the wake, which has the loop say how things are.
+            self.status.live_open();
             // Anything missed while disconnected shows in `/v1/me`'s
             // versions.
             self.sync.wake(Wake::Me);
             let (ended, proven) = self.listen(socket).await;
             if proven {
-                attempt = 0;
+                tries = Tries::default();
             }
+            if matches!(ended, Ended::Stopped) {
+                return;
+            }
+            self.status.live_down();
+            tries.out_since.get_or_insert_with(|| (self.clock)());
             match ended {
-                Ended::Stopped => return,
                 Ended::Closed(Some(CLOSE_UNAUTHORIZED)) => {
                     tracing::info!("live connection closed for its token; refreshing");
                     if let Err(failure) = self.session.refresh_after(&token).await {
-                        wait = Some(self.failed(failure, &mut attempt));
+                        wait = Some(self.failed(failure, &mut tries));
                         continue;
                     }
                     // The first reconnects at once; one after a socket that
                     // didn't prove itself backs off.
-                    if let Some(before) = attempt.checked_sub(1) {
+                    if let Some(before) = tries.attempt.checked_sub(1) {
                         wait = Some(backoff(before, (self.jitter)()));
                     }
-                    attempt = attempt.saturating_add(1);
+                    tries.attempt = tries.attempt.saturating_add(1);
                 }
                 ended => {
                     if let Ended::Closed(code) = ended {
@@ -161,8 +204,8 @@ impl Live<'_> {
                     } else {
                         tracing::warn!(?ended, "live connection lost; reconnecting");
                     }
-                    wait = Some(backoff(attempt, (self.jitter)()));
-                    attempt = attempt.saturating_add(1);
+                    wait = Some(backoff(tries.attempt, (self.jitter)()));
+                    tries.attempt = tries.attempt.saturating_add(1);
                 }
             }
         }
@@ -209,7 +252,9 @@ impl Live<'_> {
     }
 
     /// How long to wait after the socket couldn't open.
-    fn failed(&self, failure: Failure, attempt: &mut u32) -> Duration {
+    fn failed(&self, failure: Failure, tries: &mut Tries) -> Duration {
+        let now = (self.clock)();
+        let out_since = *tries.out_since.get_or_insert(now);
         if let Some(reason) = failure.signs_out() {
             // The loop signs out, without needing another request to work.
             self.sync.wake(Wake::SignedOut(reason));
@@ -219,9 +264,24 @@ impl Live<'_> {
                 retry_after: Some(wait),
                 ..
             } => wait.min(LONGEST_RETRY),
-            _ => backoff(*attempt, (self.jitter)()),
+            // The server asks for fewer requests.
+            Failure::Busy { status: 429, .. } => backoff(tries.attempt, (self.jitter)()),
+            Failure::Offline(_) | Failure::Busy { .. } => {
+                // A clock set back counts as no time.
+                let out_for = now.duration_since(out_since).unwrap_or_default();
+                let longest = if out_for < LONG_OUTAGE {
+                    LONGEST_WAIT_AT_FIRST
+                } else {
+                    LONGEST_WAIT
+                };
+                backoff_up_to(longest, tries.attempt, (self.jitter)())
+            }
+            _ => backoff(tries.attempt, (self.jitter)()),
         };
-        *attempt = attempt.saturating_add(1);
+        tries.attempt = tries.attempt.saturating_add(1);
+        let is_unreached = matches!(failure, Failure::Offline(_) | Failure::Busy { .. });
+        self.status
+            .live_failed(is_unreached.then(|| time_after(now, wait)));
         tracing::warn!(
             ?failure,
             wait_secs = wait.as_secs(),

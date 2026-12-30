@@ -1340,6 +1340,9 @@ impl FakeServer {
             if let Some(i) = state.scripted.iter().position(|s| (s.matches)(&request)) {
                 return state.scripted.remove(i).answer.map(LiveAnswer::Refused);
             }
+            if state.offline {
+                return Err(TransportError("offline".into()));
+            }
             if !valid_app(request.header("posthouse-app")) {
                 return Ok(LiveAnswer::Refused(problem(400, "bad-request", None)));
             }

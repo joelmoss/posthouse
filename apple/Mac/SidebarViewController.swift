@@ -568,7 +568,7 @@ struct SyncStatusFooter: View {
         switch session.status {
         case .idle:
             Image(systemName: "checkmark.circle")
-        case .syncing:
+        case .syncing, .connecting:
             ProgressView().controlSize(.mini)
         case .offline:
             Image(systemName: "wifi.slash")

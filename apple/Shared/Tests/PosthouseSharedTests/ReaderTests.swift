@@ -130,7 +130,7 @@ import Testing
 
 /// A draft that can't be saved keeps no mail from being read.
 @MainActor
-@Test(arguments: [SyncStatus.idle, .draftsWaiting(retryAt: .now)])
+@Test(arguments: [SyncStatus.idle, .connecting, .draftsWaiting(retryAt: .now)])
 func aBodyThatCouldntDownloadTriesAgainOnceSynced(status: SyncStatus) async throws {
     let (session, engine, events) = try aSignedInSession()
     let message = aMessage()

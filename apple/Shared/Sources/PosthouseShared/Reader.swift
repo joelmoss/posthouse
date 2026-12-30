@@ -156,7 +156,7 @@ public final class Reader {
         guard message.isSending else { return nil }
         let why =
             switch session.status {
-            case .idle, .syncing: ""
+            case .idle, .syncing, .connecting: ""
             case .offline: "It goes once you’re back online."
             case .upgradeRequired: "It goes once you update Posthouse."
             case .draftsWaiting, .failing: "Posthouse can’t send it right now."
@@ -393,7 +393,7 @@ public final class Reader {
         watchReading()
         // Back online: bodies that couldn't download try again.
         switch session.status {
-        case .idle, .draftsWaiting:
+        case .idle, .connecting, .draftsWaiting:
             for id in open where bodies[id] == .failed(.offline) {
                 retry(id)
             }

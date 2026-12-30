@@ -24,6 +24,7 @@ use crate::attachments::{Attachments, Beginning};
 use crate::bodies::{Bodies, Body, Extent, Part};
 use crate::log::{self, LogLevel, Logger};
 use crate::lost_changes::{self, LostChanges};
+use crate::status::Status;
 use crate::store::{
     self, Answering, AttachedFile, Begun, DraftContent, FileRefusal, FileSource, FlagDone, GivenUp,
     LabelChange, LabelRefusal, LabelsDone, LastMe, OpenDraft, Position, ReplyTo, SendRefusal,
@@ -97,9 +98,12 @@ pub trait Observer: Send + Sync {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncStatus {
-    /// Up to date, as far as the engine knows.
+    /// Up to date, and new mail would be heard of.
     Idle,
     Syncing,
+    /// All is synced, but the live connection is down, so new mail wouldn't be heard of. The engine
+    /// keeps trying to open it.
+    Connecting,
     /// No answer, or the server is busy; the engine tries again then.
     Offline {
         retry_at: SystemTime,
@@ -384,6 +388,7 @@ impl Engine {
             seams.attachments_kept,
         ));
         let core = Arc::new(Core {
+            status: Status::new(Arc::clone(&observer), Arc::clone(&session)),
             session,
             bodies,
             attachments,
@@ -1388,6 +1393,8 @@ struct Core {
     data_dir: PathBuf,
     /// The app's observer, silenced once the `Engine` is dropped.
     observer: Arc<dyn Observer>,
+    /// The only one to tell the observer a status.
+    status: Status,
     /// The `Engine` is gone; its loop is on its way out.
     dropped: Arc<AtomicBool>,
     jitter: Jitter,
@@ -1557,6 +1564,7 @@ impl Core {
             let live = Live {
                 session: Arc::clone(&core.session),
                 sync: &*core,
+                status: &core.status,
                 jitter: Arc::clone(&core.jitter),
                 stopping: &looping.stopping,
                 stop: &looping.live,
@@ -1657,8 +1665,6 @@ impl Core {
             () = tokio::time::sleep(FIRST_TRY_WAIT) => {}
         }
         let mut attempt: u32 = 0;
-        // What the last pass that worked, or the saves since, had the observer told.
-        let mut told = None;
         while !stop.is_set() {
             // The work and the wakes that asked for it, read together: a
             // wake adds its work and counts itself under the same lock.
@@ -1672,7 +1678,7 @@ impl Core {
             if work.is_empty() {
                 // A save has ended with nothing to fetch, or it is a wake whose work an earlier
                 // pass did.
-                self.tell_progress(&mut told);
+                self.tell_progress();
                 tokio::select! {
                     () = stop.notify.notified() => {}
                     () = self.queued.notified() => {}
@@ -1683,8 +1689,7 @@ impl Core {
             if work.signed_out.is_some() {
                 return work.signed_out;
             }
-            self.observer.status(SyncStatus::Syncing);
-            told = None;
+            self.status.sync(SyncStatus::Syncing);
             let outcome = self.pass(&stop, work).await;
             if let Err(failure) = &outcome
                 && let Some(reason) = failure.signs_out()
@@ -1694,18 +1699,18 @@ impl Core {
             let wait = match outcome {
                 Ok(()) => {
                     attempt = 0;
-                    self.tell_progress(&mut told);
+                    self.tell_progress();
                     None
                 }
                 Err(Failure::Stopped) => break,
                 Err(Failure::UpgradeRequired) => {
                     tracing::warn!("app version no longer supported");
-                    self.observer.status(SyncStatus::UpgradeRequired);
+                    self.status.sync(SyncStatus::UpgradeRequired);
                     None
                 }
                 Err(Failure::Bug(reason)) => {
                     tracing::error!(%reason, "sync failed");
-                    self.observer.status(SyncStatus::Failing { reason });
+                    self.status.sync(SyncStatus::Failing { reason });
                     None
                 }
                 Err(failure) => {
@@ -1720,7 +1725,7 @@ impl Core {
                     tracing::warn!(?failure, wait_secs = wait.as_secs(), "sync failed; waiting");
                     self.bodies.pause();
                     let retry_at = time_after((self.clock)(), wait);
-                    self.observer.status(status_of(&failure, retry_at));
+                    self.status.sync(status_of(&failure, retry_at));
                     Some((wait, retry_at))
                 }
             };
@@ -1764,18 +1769,14 @@ impl Core {
     }
 
     /// Says how things are once a pass has worked: all is synced, unless a save is under way or has
-    /// failed. The same isn't said twice.
-    fn tell_progress(&self, told: &mut Option<SyncStatus>) {
-        let status = match self.uploads.progress() {
+    /// failed.
+    fn tell_progress(&self) {
+        self.status.sync(match self.uploads.progress() {
             Progress::Done if lock(&self.wanted).is_empty() => SyncStatus::Idle,
             // What follows says when all is done.
             Progress::Done | Progress::Saving => return,
             Progress::Failed(retry_at) => SyncStatus::DraftsWaiting { retry_at },
-        };
-        if told.as_ref() != Some(&status) {
-            self.observer.status(status.clone());
-            *told = Some(status);
-        }
+        });
     }
 
     /// Saves drafts on the server until the run stops, telling the loop as each has ended.
@@ -1997,7 +1998,7 @@ impl Core {
             }
         };
         if let Err(error) = self.finish_sign_out(ending) {
-            self.observer.status(SyncStatus::Failing {
+            self.status.sync(SyncStatus::Failing {
                 reason: error.to_string(),
             });
         }

@@ -21,9 +21,14 @@ const LONGEST_WAIT: Duration = Duration::from_secs(5 * 60);
 /// minutes, then shortened by up to half by `jitter`, a number from 0 to 1
 /// (sync spec, section 10).
 pub(crate) fn backoff(attempt: u32, jitter: f64) -> Duration {
+    backoff_up_to(LONGEST_WAIT, attempt, jitter)
+}
+
+/// The same, but doubling only up to `longest`.
+pub(crate) fn backoff_up_to(longest: Duration, attempt: u32, jitter: f64) -> Duration {
     let wait = FIRST_WAIT
         .saturating_mul(2_u32.saturating_pow(attempt.min(31)))
-        .min(LONGEST_WAIT);
+        .min(longest);
     wait.mul_f64(1.0 - jitter.clamp(0.0, 1.0) / 2.0)
 }
 

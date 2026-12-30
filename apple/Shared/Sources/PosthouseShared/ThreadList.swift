@@ -276,7 +276,8 @@ public final class ThreadList {
             // and one the engine can't finish won't bring one.
             switch session.status {
             case .syncing, .offline: isGettingMail = true
-            case .idle, .draftsWaiting, .upgradeRequired, .failing: isGettingMail = false
+            case .idle, .connecting, .draftsWaiting, .upgradeRequired, .failing:
+                isGettingMail = false
             }
         }
     }

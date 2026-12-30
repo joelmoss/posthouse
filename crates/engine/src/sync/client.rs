@@ -158,6 +158,8 @@ impl Failure {
 pub(crate) struct Api {
     transport: Arc<dyn Transport>,
     app: String,
+    /// When the server last answered a request, unless one since got no answer, or a `5xx`.
+    answered: Mutex<Option<Instant>>,
 }
 
 impl Api {
@@ -165,7 +167,16 @@ impl Api {
         Api {
             transport,
             app: app.header(),
+            answered: Mutex::new(None),
         }
+    }
+
+    /// Notes whether a request got an answer of this status, or none.
+    fn note(&self, status: Option<u16>) {
+        let answered = status
+            .filter(|status| *status < 500)
+            .map(|_| Instant::now());
+        *self.answered.lock().unwrap_or_else(|e| e.into_inner()) = answered;
     }
 
     fn request(&self, method: Method, path: String) -> Request {
@@ -190,11 +201,9 @@ impl Api {
     /// Sends the request, and turns an error status into a [`Failure`].
     async fn send(&self, request: Request) -> Result<Response, Failure> {
         let path = request.path.clone();
-        let response = self
-            .transport
-            .send(request)
-            .await
-            .map_err(|e| Failure::Offline(e.0))?;
+        let answer = self.transport.send(request).await;
+        self.note(answer.as_ref().ok().map(|response| response.status));
+        let response = answer.map_err(|e| Failure::Offline(e.0))?;
         // The Mailbox is there, and hasn't the raw message asked about.
         let not_uploaded = response.status == 404 && response.header("upload-offset").is_some();
         if response.status >= 400 && !not_uploaded {
@@ -208,11 +217,9 @@ impl Api {
     /// Sends a download, and turns an error status into a [`Failure`].
     async fn download(&self, request: Request) -> Result<Streamed, Failure> {
         let path = request.path.clone();
-        let answer = self
-            .transport
-            .download(request)
-            .await
-            .map_err(|e| Failure::Offline(e.0))?;
+        let answer = self.transport.download(request).await;
+        self.note(answer.as_ref().ok().map(|answer| answer.status));
+        let answer = answer.map_err(|e| Failure::Offline(e.0))?;
         if answer.status >= 400 {
             let response = answer.collect().await.map_err(|e| Failure::Offline(e.0))?;
             let failure = Failure::from_response(&response);
@@ -668,6 +675,13 @@ impl Session {
     /// refresh every caller shares.
     pub(crate) async fn refresh_after(&self, stale: &str) -> Result<(), Failure> {
         self.refresh(stale).await
+    }
+
+    /// Whether the server has answered a request since then, and none after that failed. The live
+    /// connection isn't a request.
+    pub(crate) fn answered_since(&self, since: Instant) -> bool {
+        let answered = *self.api.answered.lock().unwrap_or_else(|e| e.into_inner());
+        answered.is_some_and(|at| at >= since)
     }
 
     /// Opens the live connection with this access token, or nothing if the

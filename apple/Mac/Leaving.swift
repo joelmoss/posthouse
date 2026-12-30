@@ -205,7 +205,7 @@ final class Leaving {
         let end = ContinuousClock.now + patience
         await session.actions.finish()
         await session.engine?.finishSaves()
-        while ContinuousClock.now < end, [.idle, .syncing].contains(session.status),
+        while ContinuousClock.now < end, [.idle, .syncing, .connecting].contains(session.status),
             let unsent = session.unsentActions, unsent > 0
         {
             try? await Task.sleep(for: .milliseconds(50))

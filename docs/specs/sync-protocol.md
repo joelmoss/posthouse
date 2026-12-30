@@ -1546,6 +1546,9 @@ others: nothing was sent, and the draft stays as it was.
 `Retry-After`, and after network errors and other `5xx`, it waits
 exponentially longer between tries (from 1 second, doubling, up to 5 minutes),
 each wait randomised by up to half its length so Devices don't retry in step.
+Opening the live connection is tried more often after no answer, or a `5xx`
+with no `Retry-After`: at most 10 seconds apart for the first 10 minutes, then
+at most 1 minute, so that mail comes soon after the server is back.
 A Nudge or the person pulling to refresh resets the wait. The real rate limits
 are server config kept outside this repository, so this spec names the
 responses and no numbers.

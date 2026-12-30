@@ -581,6 +581,7 @@ private final class Writing {
         (.draftsWaiting(retryAt: .now), "It’s waiting to be sent"),
         (.upgradeRequired, "It will be sent once you update Posthouse"),
         (.idle, "Sending message"),
+        (.connecting, "Sending message"),
     ]
     for (status, text) in said {
         writing.events.yield(.status(status))

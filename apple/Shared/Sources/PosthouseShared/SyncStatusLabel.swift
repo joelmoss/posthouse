@@ -19,6 +19,8 @@ extension SyncStatus {
             return "Up to date"
         case .syncing:
             return "Syncing…"
+        case .connecting:
+            return "Connecting…"
         case .offline(let retryAt):
             return "Offline, retrying \(retry(retryAt))"
         case .draftsWaiting(let retryAt):
@@ -42,7 +44,7 @@ extension SyncStatus {
     public var retryAt: Date? {
         switch self {
         case .offline(let retryAt), .draftsWaiting(let retryAt): retryAt
-        case .idle, .syncing, .upgradeRequired, .failing: nil
+        case .idle, .syncing, .connecting, .upgradeRequired, .failing: nil
         }
     }
 }

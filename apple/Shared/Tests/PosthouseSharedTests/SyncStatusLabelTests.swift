@@ -18,6 +18,7 @@ import PosthouseShared
 
     #expect(label(.idle) == "Up to date")
     #expect(label(.syncing) == "Syncing…")
+    #expect(label(.connecting) == "Connecting…")
     #expect(label(.offline(retryAt: retryAt)) == "Offline, retrying at 14:02")
     #expect(label(.draftsWaiting(retryAt: retryAt)) == "Mail waiting, retrying at 14:02")
     #expect(label(.upgradeRequired) == "Update Posthouse to keep syncing")
