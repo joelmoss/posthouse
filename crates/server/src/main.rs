@@ -165,7 +165,7 @@ async fn missing_raw() -> Result<(), Box<dyn Error>> {
 }
 
 async fn serve() -> Result<(), Box<dyn Error>> {
-    let db = db::connect().await?;
+    let db = db::connect_to_serve().await?;
     let audit_db = db::connect_audit(&db).await?;
     // Without its months every audited write fails, so a role that can't keep
     // them stops the server now, not months from now.

@@ -98,9 +98,9 @@ pub(crate) async fn hold(
     .fetch_one(&mut *tx)
     .await?;
     if unsure {
-        return Err(sqlx::Error::Io(std::io::Error::other(
-            "a raw message's removal stopped part-way: it can be stored again in 5 minutes",
-        )));
+        return Err(sqlx::Error::Protocol(
+            "a raw message's removal stopped part-way: it can be stored again in 5 minutes".into(),
+        ));
     }
     uploads::note(&mut *tx, mailbox_id, hash).await?;
     tx.commit().await?;

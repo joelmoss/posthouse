@@ -1478,7 +1478,7 @@ The engine acts on `type`; `title` and `detail` are for people and logs.
 | 422 | (Action rejections) | Inside an Action result only. See below. |
 | 426 | `upgrade-required` | This app version is no longer supported. Ask the person to update. |
 | 429 | `rate-limited` | Too many requests. Wait for `Retry-After`. |
-| 503 | `unavailable` | The server is busy or down for maintenance. Wait for `Retry-After`. |
+| 503 | `unavailable` | The server is busy or down for maintenance, or can't reach its database. Wait for `Retry-After`, which is 5 seconds for the database. |
 
 **Action rejections** carry a problem with one of these types:
 `label-name-taken`, `label-name-invalid` (nothing is left of it once tidied, or it is

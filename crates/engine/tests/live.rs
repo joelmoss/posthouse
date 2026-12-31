@@ -950,6 +950,23 @@ async fn a_socket_lost_at_once_after_an_outage_is_soon_tried_again() {
     assert_eq!(gaps(&h.server)[1], Duration::from_secs(16));
 }
 
+/// As when only the server's database is out of reach.
+#[tokio::test(start_paused = true)]
+async fn waits_the_server_asked_for_dont_count_towards_the_backoff() {
+    let h = started(FakeServer::new()).await;
+    for _ in 0..60 {
+        h.server
+            .fail_next(to("/v1/live"), Ok(problem(503, "unavailable", Some(5))));
+    }
+    h.server.lose_live();
+    h.server.live_opens(2).await;
+
+    h.server.close_live(1012);
+    h.server.live_opens(3).await;
+
+    assert_eq!(gaps(&h.server)[1], Duration::from_secs(2));
+}
+
 /// The short waits are for a server that can't be reached, not for one that asks for less, or
 /// answers what waiting won't change.
 #[tokio::test(start_paused = true)]

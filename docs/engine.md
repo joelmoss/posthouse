@@ -1364,7 +1364,8 @@ Nudges wake the loop. The code is in `crates/engine/src/sync/live.rs`.
   the server is back, so this is how soon mail comes after an outage. The 10 minutes are by the wall
   clock, from when the connection was lost, or first couldn't open, until a socket proves itself
   (below). After any other failure, or a socket that didn't prove itself, the waits double up to 5
-  minutes. Tries that are already 10 seconds or a minute apart don't count towards that doubling.
+  minutes. Tries that are already 10 seconds or a minute apart don't count towards that doubling, nor
+  do those that waited for a `Retry-After`.
 - **A socket proves itself** when it hears a ping or a Nudge, or stays open
   for 30 seconds. Only that resets the backoff. A socket that opens and
   closes at once counts as a failed try, so it can't reconnect, and fetch

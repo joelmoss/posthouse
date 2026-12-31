@@ -17,12 +17,14 @@ mod sign_up;
 use askama::Template;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ORIGIN};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ORIGIN, RETRY_AFTER};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 
+use crate::db;
+use crate::problem::DATABASE_RETRY_AFTER;
 use crate::state::AppState;
 
 /// Forms and the passkey script send little.
@@ -208,6 +210,12 @@ pub struct PageError {
 }
 
 impl PageError {
+    /// The database can't be reached.
+    pub const UNAVAILABLE: Self = Self::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Posthouse is busy. Try again in a moment.",
+    );
+
     pub const fn new(status: StatusCode, message: &'static str) -> Self {
         Self { status, message }
     }
@@ -224,7 +232,11 @@ impl PageError {
 
 impl From<sqlx::Error> for PageError {
     fn from(error: sqlx::Error) -> Self {
-        Self::internal(error)
+        if !db::is_unreachable(&error) {
+            return Self::internal(error);
+        }
+        tracing::error!("{error}");
+        Self::UNAVAILABLE
     }
 }
 
@@ -234,6 +246,11 @@ impl IntoResponse for PageError {
             message: self.message,
         };
         let html = page.render().unwrap_or_else(|_| self.message.to_owned());
-        (self.status, Html(html)).into_response()
+        let mut response = (self.status, Html(html)).into_response();
+        if self.status == StatusCode::SERVICE_UNAVAILABLE {
+            let headers = response.headers_mut();
+            headers.insert(RETRY_AFTER, HeaderValue::from(DATABASE_RETRY_AFTER));
+        }
+        response
     }
 }

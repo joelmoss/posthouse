@@ -328,8 +328,7 @@ async fn find(
     let key = state
         .storage
         .key(&mut conn, workspace_id)
-        .await
-        .map_err(Problem::internal)?
+        .await?
         .ok_or_else(|| {
             Problem::internal(format!(
                 "Workspace {workspace_id} holds mail but has no key"

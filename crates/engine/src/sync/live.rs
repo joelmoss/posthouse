@@ -264,7 +264,11 @@ impl Live<'_> {
             Failure::Busy {
                 retry_after: Some(wait),
                 ..
-            } => wait.min(LONGEST_RETRY),
+            } => {
+                // The server chose it, so it says nothing of how long to wait after the next.
+                is_growing = false;
+                wait.min(LONGEST_RETRY)
+            }
             // The server asks for fewer requests.
             Failure::Busy { status: 429, .. } => backoff(tries.attempt, (self.jitter)()),
             Failure::Offline(_) | Failure::Busy { .. } => {

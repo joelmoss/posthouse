@@ -12,6 +12,10 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use crate::deliver::Refused;
+use crate::{db, jobs};
+
+/// How many seconds to wait before trying again, when the database can't be reached.
+pub const DATABASE_RETRY_AFTER: u64 = 5;
 
 #[derive(Debug)]
 pub struct Problem {
@@ -299,6 +303,11 @@ impl Problem {
         )
     }
 
+    /// Whether the server can't take this now, but may soon.
+    pub fn is_unavailable(&self) -> bool {
+        self.status == StatusCode::SERVICE_UNAVAILABLE
+    }
+
     /// Whether something went wrong on our side, so it may work next time.
     pub fn is_ours(&self) -> bool {
         self.status.is_server_error()
@@ -319,9 +328,27 @@ impl Problem {
     }
 }
 
+/// `unavailable` when the database can't be reached, and our own failure otherwise.
 impl From<sqlx::Error> for Problem {
     fn from(error: sqlx::Error) -> Self {
-        Self::internal(error)
+        if !db::is_unreachable(&error) {
+            return Self::internal(error);
+        }
+        tracing::error!("{error}");
+        Self {
+            more: Some(More::After(DATABASE_RETRY_AFTER)),
+            ..Self::unavailable()
+        }
+    }
+}
+
+/// As the database's error, if it is one.
+impl From<jobs::Error> for Problem {
+    fn from(error: jobs::Error) -> Self {
+        match error.downcast::<sqlx::Error>() {
+            Ok(error) => Self::from(*error),
+            Err(error) => Self::internal(error),
+        }
     }
 }
 
@@ -333,7 +360,7 @@ impl From<Refused> for Problem {
         let mut addresses = Addresses::NONE;
         let mut more = None;
         let (kind, title) = match refused {
-            Refused::Failed(error) => return Self::internal(error),
+            Refused::Failed(error) => return Self::from(error),
             Refused::NotAllowed => ("sending-not-allowed", "Sending isn't allowed"),
             Refused::InReview => ("domain-in-review", "The domain is being looked at"),
             Refused::DomainRefused => (

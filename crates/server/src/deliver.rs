@@ -17,6 +17,7 @@ use crate::address::{self, BaseAddress};
 use crate::audit::{self, Acting, Actor};
 use crate::checks::reviews::Hold;
 use crate::daily_limit::{self, DailyLimits};
+use crate::db;
 use crate::delivery_report;
 use crate::dkim::signing::{SIGNING, Signer};
 use crate::history;
@@ -983,13 +984,15 @@ async fn mark(
 /// handover's own mark is taken off: one that is uncertain by now, or marked
 /// again since, is left.
 async fn unmark(db: &PgPool, delivery_id: Uuid, handover: i32) -> sqlx::Result<bool> {
+    // Left marked, it would be uncertain, though it certainly didn't go.
+    let mut conn = db::acquire_patiently(db).await?;
     let unmarked = sqlx::query!(
         "UPDATE deliveries SET state = 'waiting', state_changed_at = now()
          WHERE id = $1 AND state = 'handing_over' AND handovers = $2",
         delivery_id,
         handover
     )
-    .execute(db)
+    .execute(&mut *conn)
     .await?;
     Ok(unmarked.rows_affected() > 0)
 }
@@ -1014,6 +1017,8 @@ async fn unmark(db: &PgPool, delivery_id: Uuid, handover: i32) -> sqlx::Result<b
 /// He is told of each handover once, as it is first known to be taken. Postfix
 /// can send several reports of one, and bring each again.
 pub(crate) async fn handed_over(db: &PgPool, delivery_id: Uuid, handover: i32) -> sqlx::Result<()> {
+    // Unrecorded, it would be uncertain, though it certainly went.
+    let mut conn = db::acquire_patiently(db).await?;
     let news = sqlx::query!(
         r#"UPDATE deliveries d
          SET state = CASE WHEN was.unsettled THEN 'handed_over' ELSE d.state END,
@@ -1030,7 +1035,7 @@ pub(crate) async fn handed_over(db: &PgPool, delivery_id: Uuid, handover: i32) -
         delivery_id,
         handover
     )
-    .fetch_optional(db)
+    .fetch_optional(&mut *conn)
     .await?;
     // Settled and known already, or the Delivery is gone.
     let Some(was) = news.filter(|was| !was.known) else {

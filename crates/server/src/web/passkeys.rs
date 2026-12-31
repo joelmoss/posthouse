@@ -59,7 +59,7 @@ pub async fn begin(
 
 fn registration_problem(error: RegistrationError) -> Problem {
     match error {
-        RegistrationError::Database(error) => Problem::internal(error),
+        RegistrationError::Database(error) => Problem::from(error),
         _ => Problem::internal("couldn't begin registering a passkey"),
     }
 }
@@ -100,7 +100,7 @@ pub async fn finish(
             StatusCode::BAD_REQUEST,
             "That didn't work. Try adding the passkey again.",
         ),
-        Err(RegistrationError::Database(error)) => return Err(Problem::internal(error)),
+        Err(RegistrationError::Database(error)) => return Err(Problem::from(error)),
     })
 }
 
@@ -139,6 +139,7 @@ pub async fn sign_in(
                     StatusCode::UNAUTHORIZED,
                     "That passkey didn't sign you in. Try again, or use your password.",
                 )),
+                None if problem.is_unavailable() => Err(PageError::UNAVAILABLE),
                 None => Err(PageError::internal("passkey sign-in failed on our side")),
             };
         }

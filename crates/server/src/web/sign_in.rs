@@ -57,6 +57,7 @@ pub async fn with_password(
                     StatusCode::UNAUTHORIZED,
                     "That address or password isn't right.".to_owned(),
                 ),
+                None if problem.is_unavailable() => return Err(PageError::UNAVAILABLE),
                 None => return Err(PageError::internal("password sign-in failed on our side")),
             };
             let page = SignInPage {

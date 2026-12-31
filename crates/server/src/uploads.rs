@@ -63,8 +63,7 @@ pub async fn held(
     let key = state
         .storage
         .key(&mut *state.db.acquire().await?, workspace_id)
-        .await
-        .map_err(Problem::internal)?;
+        .await?;
     // Before looking for the whole of it, so that one finished in between is found there.
     let offset = match key {
         Some(key) => {
@@ -126,8 +125,7 @@ pub async fn upload(
     let key = state
         .storage
         .key_for_delivery(&state.db, &actor, workspace_id)
-        .await
-        .map_err(Problem::internal)?;
+        .await?;
     let arriving = Arriving {
         body,
         stopping: state.stopping.clone(),
@@ -279,8 +277,7 @@ impl Uploading {
         self.state
             .storage
             .store_hashed(&self.state.db, &self.key, self.mailbox_id, self.hash, raw)
-            .await
-            .map_err(Problem::internal)?
+            .await?
             .ok_or_else(Problem::not_found)?;
         // It is stored, whatever becomes of this, which goes within a day by itself.
         let _ = self.forget().await;
@@ -538,11 +535,7 @@ async fn hold(state: &AppState, mailbox_id: Uuid, hash: &Hash) -> Result<Option<
         return Ok(None);
     }
     let mut conn = state.db.acquire().await?;
-    let key = state
-        .storage
-        .key(&mut conn, workspace_id)
-        .await
-        .map_err(Problem::internal)?;
+    let key = state.storage.key(&mut conn, workspace_id).await?;
     drop(conn);
     match key {
         // It may have been removed just before, or before the database was restored.

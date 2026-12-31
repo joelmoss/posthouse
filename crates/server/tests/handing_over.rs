@@ -13,6 +13,8 @@ use posthouse_server::deliver::{self, Edge, Settle};
 use posthouse_server::jobs::Ran;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use std::time::Duration;
 use uuid::Uuid;
 
 /// Makes the last commit of a job that finishes fail, and nothing before it.
@@ -150,6 +152,41 @@ async fn an_answer_that_cant_be_recorded_never_sends_it_again(db: PgPool) {
 
     assert_eq!(joel.state(delivery).await, "uncertain");
     assert_eq!(joel.postfix.handed().len(), 1);
+}
+
+/// Whatever Postfix said is certain, so it is worth more of a wait than a request gives.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn its_answer_is_recorded_though_no_connection_is_free_at_first(db: PgPool) {
+    let mut joel = Sender::allowed(&db).await;
+    // One for the job, and one for what it records.
+    let two_connections = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_millis(50))
+        .connect_with((*db.connect_options()).clone())
+        .await
+        .unwrap();
+    let answers = [
+        (TAKEN, "handed_over"),
+        ("451 4.3.0 Try again later", "waiting"),
+    ];
+    for (count, (answer, state)) in (1..).zip(answers) {
+        joel.db = db.clone();
+        let delivery = joel.send(MESSAGE).await.unwrap();
+        joel.postfix.on_data(OnData::Hold(answer));
+        joel.db = two_connections.clone();
+        let run = joel.start();
+        joel.postfix.until_handed(count).await;
+        let busy = two_connections.acquire().await.unwrap();
+
+        joel.postfix.go_on();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(busy);
+
+        assert!(finished(&run.await.unwrap().unwrap()), "{answer}");
+        joel.db = db.clone();
+        assert_eq!(joel.state(delivery).await, state, "{answer}");
+    }
+    two_connections.close().await;
 }
 
 // Postfix's answers.
