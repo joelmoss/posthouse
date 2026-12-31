@@ -5,41 +5,64 @@
 #   bin/build-mac         build it, and say where it is
 #   bin/build-mac --open  open it too, once it's built
 #
-# Quit the copy built here first: the build replaces it. Needs xcodegen on
-# PATH, and Xcode signed in to an Apple ID on Posthouse's team.
+# If the copy built here is running, it is quit once the new one is built, and
+# the new one opened in its place, without coming to the front. Needs xcodegen
+# on PATH, and Xcode signed in to an Apple ID on Posthouse's team.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 derived="$root/apple/DerivedData"
 app="$derived/Build/Products/Release/Posthouse.app"
+# Built apart from the app, which may be running.
+staging="$derived/Release-build"
+built="$staging/Build/Products/Release/Posthouse.app"
+# How many seconds the app has to quit. It may first ask about a draft.
+quit_timeout=120
 say() { echo "build-mac: $*" >&2; }
 
 open=
 case "$#:${1:-}" in
   0:) ;;
   1:--open) open=1 ;;
-  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac
 
 command -v xcodegen >/dev/null || { say "xcodegen isn't installed: brew install xcodegen"; exit 1; }
 
-# Compared as text, not with pgrep -f, which would read the path as a pattern.
-check_quit() {
-  local running
-  running="$(ps -axo comm=)"
-  if grep -qxF "$app/Contents/MacOS/Posthouse" <<<"$running"; then
-    say "Posthouse is running from this checkout. Quit it, then run this again."
-    exit 1
-  fi
+# The process of the app, if it is running. Compared as text, not with pgrep -f,
+# which would read the path as a pattern.
+running() {
+  ps -axo pid=,comm= | APP="$app/Contents/MacOS/Posthouse" awk '
+    { pid = $1; sub(/^ *[0-9]+ +/, "") } $0 == ENVIRON["APP"] { print pid; exit }'
 }
 
-check_quit
+# Asks the app to quit, as its menu does, so that it keeps what is in open
+# drafts. By process, since a Debug build has the same name and identifier.
+quit() { # pid
+  local waited=0
+  say "quitting Posthouse"
+  osascript -l JavaScript - "$1" >/dev/null <<'JS'
+ObjC.import("AppKit");
+function run([pid]) {
+  const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(pid));
+  if (!app.isNil()) app.terminate;
+}
+JS
+  while [ -n "$(running)" ]; do
+    if [ "$waited" -ge "$quit_timeout" ]; then
+      say "Posthouse hasn't quit, so it is still the old build. See if it is asking about a draft, then run this again with --open."
+      exit 1
+    fi
+    if [ "$waited" -eq 5 ]; then say "waiting for Posthouse to quit: it may be asking about a draft"; fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
 "$root/bin/build-bridge"
 
 say "building the app"
 (cd "$root/apple" && xcodegen -q)
-# Again, since the engine can take minutes to compile.
-check_quit
 # Xcode adds the Mac tests' packages to the shared package's lockfile, which is
 # committed without them. Put back as it was, so a build changes no tracked file.
 lock="$root/apple/Shared/Package.resolved"
@@ -49,7 +72,22 @@ trap 'cp "$kept" "$lock"; rm -f "$kept"' EXIT
 xcodebuild build -quiet \
   -project "$root/apple/Posthouse.xcodeproj" -scheme Posthouse \
   -configuration Release -destination 'platform=macOS,arch=arm64' \
-  -derivedDataPath "$derived" -allowProvisioningUpdates
+  -derivedDataPath "$staging" -clonedSourcePackagesDirPath "$derived/SourcePackages" \
+  -allowProvisioningUpdates
+
+# Copied before the app quits, so that it is away only for a moment.
+mkdir -p "$(dirname "$app")"
+rm -rf "$app.new"
+ditto "$built" "$app.new"
+pid="$(running)"
+if [ -n "$pid" ]; then quit "$pid"; fi
+rm -rf "$app"
+mv "$app.new" "$app"
 
 say "built $(git -C "$root" rev-parse --short HEAD): $app"
-if [ -n "$open" ]; then open "$app"; fi
+if [ -n "$open" ]; then
+  open "$app"
+elif [ -n "$pid" ]; then
+  say "opening Posthouse again"
+  open -g "$app"
+fi

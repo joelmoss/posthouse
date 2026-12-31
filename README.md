@@ -38,7 +38,8 @@ cd apple && xcodegen && open Posthouse.xcodeproj
 
 To build the Mac app to use, not to work on, run `bin/build-mac`. It builds the
 engine and a Release build of the app, and says where the app is. `--open` opens
-it too. To update the app, pull, quit it, and run that again.
+it too. To update the app, pull and run that again. If the app is running, it is quit
+once the new one is built, and opened again.
 
 The Mac app is signed with Posthouse's Apple Developer team, so building it
 needs Xcode signed in to an Apple ID on that team. The first build makes the
