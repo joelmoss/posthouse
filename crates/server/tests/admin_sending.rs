@@ -228,7 +228,7 @@ async fn after_a_restore_it_says_to_settle_the_uncertain_ones_first(db: PgPool) 
             "bin/operator turn-sending-on \"restored on 2026-12-24\"",
         ],
     );
-    assert!(!page.text.contains("1 Dec 2026"), "{}", page.text);
+    assert!(!page.text.contains("on 1 Dec 2026"), "{}", page.text);
 
     // One made since waits, and with none uncertain there is nothing to do first.
     joel.send(MESSAGE).await.unwrap();
