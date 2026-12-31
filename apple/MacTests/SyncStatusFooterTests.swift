@@ -17,7 +17,7 @@ import Testing
     let retryAt = Date.now + 600
     for status in [
         SyncStatus.syncing, .connecting, .offline(retryAt: retryAt),
-        .draftsWaiting(retryAt: retryAt), .idle,
+        .draftsWaiting(retryAt: retryAt), .upgradeRequired, .failing(reason: ""), .idle,
     ] {
         events.yield(.status(status))
         try await until { session.status == status }

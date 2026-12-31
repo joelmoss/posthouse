@@ -526,12 +526,14 @@ final class LabelCell: NSTableCellView {
 /// One quiet line saying what syncing is doing. Never an alert.
 struct SyncStatusFooter: View {
     let session: Session
-    /// When the clock, not the status, last changed what this says.
-    @State private var changedAt = Date.distantPast
+    /// How often the clock, not the status, has changed what this says.
+    @State private var redraws = 0
 
     var body: some View {
+        // Read, so that a change to it draws this again.
+        let _ = redraws
         let label = session.status.label
-        let detail = session.status.detail(now: max(changedAt, .now))
+        let detail = session.status.detail()
         HStack(spacing: 6) {
             icon
                 .frame(width: 14, height: 14)
@@ -551,20 +553,20 @@ struct SyncStatusFooter: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel([label, detail].compactMap(\.self).joined(separator: ". "))
         .animation(.default, value: session.status)
-        .task(id: session.status.retryAt) { await changeOnceSoon() }
+        .task(id: session.status.retryAt) { await redrawOnceSoon() }
     }
 
     /// Says the detail again once it reads differently with no new status: a
     /// retry's time gives way to "soon" a minute before it.
-    private func changeOnceSoon() async {
+    private func redrawOnceSoon() async {
         guard let retryAt = session.status.retryAt else { return }
         let soon = retryAt.addingTimeInterval(-SyncStatus.retrySoonWindow)
-        guard soon > .now else { return }
         // Again, if the clock was put back meanwhile.
         while soon > .now {
             do { try await Task.sleep(for: .seconds(soon.timeIntervalSinceNow)) } catch { return }
         }
-        changedAt = soon
+        // Even if it was soon already, since it may not have been when this was last drawn.
+        redraws += 1
     }
 
     @ViewBuilder private var icon: some View {

@@ -16,8 +16,8 @@ extension SyncStatus {
         case .connecting: "Connecting…"
         case .offline: "Offline"
         case .draftsWaiting: "Mail waiting"
-        case .upgradeRequired: "Update Posthouse to keep syncing"
-        case .failing: "Can’t sync right now"
+        case .upgradeRequired: "Update needed"
+        case .failing: "Can’t sync"
         }
     }
 

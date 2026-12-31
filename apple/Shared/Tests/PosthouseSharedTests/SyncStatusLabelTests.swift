@@ -24,9 +24,9 @@ import PosthouseShared
     #expect(says(.draftsWaiting(retryAt: retryAt), "Mail waiting", "Retrying at 14:02."))
     #expect(
         says(
-            .upgradeRequired, "Update Posthouse to keep syncing",
+            .upgradeRequired, "Update needed",
             "This version of Posthouse is too old for the server."))
-    #expect(says(.failing(reason: "a 400 from /v1/me"), "Can’t sync right now"))
+    #expect(says(.failing(reason: "a 400 from /v1/me"), "Can’t sync"))
 }
 
 @Test func aRetryAMinuteAwayOrLessIsSoonNotAMinuteThatLooksPast() {
