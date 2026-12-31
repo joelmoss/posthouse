@@ -147,9 +147,12 @@ impl Visit for Line {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, Once};
 
     use super::{LogLevel, Logger, dispatch};
+
+    /// Waited for by every test, since a `log` record made while another installs it is lost.
+    static PASSES_ON_LOG_RECORDS: Once = Once::new();
 
     /// Keeps what reaches the `Logger`.
     #[derive(Default)]
@@ -165,7 +168,7 @@ mod tests {
     /// records passed on to `tracing` as an app might.
     fn logged(f: impl FnOnce()) -> Vec<String> {
         use tracing_subscriber::util::SubscriberInitExt;
-        let _ = tracing_subscriber::registry().try_init();
+        PASSES_ON_LOG_RECORDS.call_once(|| tracing_subscriber::registry().init());
         let logs = Arc::new(Logs::default());
         tracing::dispatcher::with_default(&dispatch(logs.clone(), LogLevel::Trace), f);
         logs.0.lock().unwrap().clone()
