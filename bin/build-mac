@@ -30,10 +30,12 @@ esac
 command -v xcodegen >/dev/null || { say "xcodegen isn't installed: brew install xcodegen"; exit 1; }
 
 # The process of the app, if it is running. Compared as text, not with pgrep -f,
-# which would read the path as a pattern.
+# which would read the path as a pattern. Reads every line, since ps fails when
+# its output is cut short, and pipefail would end the script.
 running() {
   ps -axo pid=,comm= | APP="$app/Contents/MacOS/Posthouse" awk '
-    { pid = $1; sub(/^ *[0-9]+ +/, "") } $0 == ENVIRON["APP"] { print pid; exit }'
+    { pid = $1; sub(/^ *[0-9]+ +/, "") }
+    $0 == ENVIRON["APP"] && !found { print pid; found = 1 }'
 }
 
 # Asks the app to quit, as its menu does, so that it keeps what is in open
