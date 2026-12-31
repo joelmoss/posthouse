@@ -22,6 +22,7 @@ use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
 use crate::auth::guard::SignedIn;
+use crate::db;
 use crate::problem::Problem;
 use crate::state::AppState;
 
@@ -285,12 +286,14 @@ pub async fn listen(
                 // Postgres keeps no signal for a listener that isn't
                 // connected, so any sent meanwhile are lost.
                 Ok(None) | Err(_) => {
+                    let lost_at = Instant::now();
                     tracing::warn!("lost the connection that hears nudges: closing every socket");
                     live.close_all(CLOSE_MISSED_NUDGES);
                     let Some(again) = resubscribe(&db, &mut stopping).await else {
                         break;
                     };
                     listener = again;
+                    tracing::info!(down_for = ?lost_at.elapsed(), "hearing nudges again");
                     // Sockets opened while it was down missed nudges too.
                     live.close_all(CLOSE_MISSED_NUDGES);
                 }
@@ -301,7 +304,11 @@ pub async fn listen(
 }
 
 async fn subscribe(db: &PgPool) -> sqlx::Result<PgListener> {
+    // Waited for here, so that an outage logs a warning every half a minute, not every few seconds.
+    drop(db::acquire_patiently(db).await?);
     let mut listener = PgListener::connect_with(db).await?;
+    // Or it would say that it lost its connection only once it had another.
+    listener.eager_reconnect(false);
     listener.listen("nudges").await?;
     Ok(listener)
 }
