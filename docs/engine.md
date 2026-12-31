@@ -321,6 +321,11 @@ spec](specs/sync-protocol.md#deleting-for-good) says what goes, and `is_to_be_de
 - **A save waiting before it** isn't replaced by the next one, and isn't withdrawn, not even when
   the draft is emptied. Both go, in order. What is saved after the delete is a new draft, and can be
   withdrawn.
+- **If the server kept that save as a copy,** the delete is for the copy. The copy isn't in Trash,
+  though the draft was, and only what is in Trash can go. So if no move to Trash that waits is for
+  the copy too, `draft_saved_as` puts one before the delete, in a place that was left for it as the
+  delete was queued. What is saved after the delete stays behind both. It does that only for a copy:
+  a draft that took the save stays if another Device has moved it out of Trash.
 - **An emptied draft** is `delete_emptied_draft(mailbox, id)`, for one begun in a window that closes
   with nothing in it. It takes each save that hasn't been tried out of the outbox, back to one with a
   delete behind it, then moves what was last saved here to Trash and deletes it from there. If

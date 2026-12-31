@@ -1017,6 +1017,33 @@ impl Writes<'_> {
         self.queue_aimed(mailbox_id, change, None, now)
     }
 
+    /// Puts an Action in the last free place between these two in the outbox, as if it had been
+    /// queued then with the later one. Does nothing if there is none, as before a delete that an
+    /// older build queued.
+    pub(super) fn queue_between(
+        &self,
+        mailbox_id: Uuid,
+        after: Position,
+        before: Position,
+        change: Change,
+    ) -> Result<()> {
+        let free: Option<(Position, i64)> = self
+            .tx
+            .prepare_cached(
+                "SELECT o.position - 1, (SELECT queued_at FROM outbox WHERE position = ?2)
+                 FROM outbox o
+                 WHERE o.position > ?1 AND o.position <= ?2
+                   AND NOT EXISTS (SELECT 1 FROM outbox WHERE position = o.position - 1)
+                 ORDER BY o.position DESC LIMIT 1",
+            )?
+            .query_row([after, before], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        if let Some((at, queued_at)) = free {
+            self.queue_at(Some(at), mailbox_id, change, None, queued_at)?;
+        }
+        Ok(())
+    }
+
     /// Takes the next position for something that isn't an Action, so that whatever is chosen
     /// before it can be told from what is chosen after.
     pub(super) fn take_position(&self) -> Result<Position> {
@@ -1043,16 +1070,29 @@ impl Writes<'_> {
         as_of: Option<Position>,
         now: i64,
     ) -> Result<Position> {
+        self.queue_at(None, mailbox_id, change, as_of, now)
+    }
+
+    /// [`Writes::queue_aimed`], at this position if one is given, which must be free.
+    fn queue_at(
+        &self,
+        at: Option<Position>,
+        mailbox_id: Uuid,
+        change: Change,
+        as_of: Option<Position>,
+        now: i64,
+    ) -> Result<Position> {
         let action = Action {
             id: Uuid::now_v7(),
             change,
         };
         self.tx
             .prepare_cached(
-                "INSERT INTO outbox (id, mailbox_id, action, queued_at, aimed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO outbox (position, id, mailbox_id, action, queued_at, aimed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?
             .execute(params![
+                at,
                 action.id,
                 mailbox_id,
                 serde_json::to_string(&action)?,

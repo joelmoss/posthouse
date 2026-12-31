@@ -11,7 +11,7 @@ use uuid::Uuid;
 use super::drafts::Written;
 use super::files::{Kept, begun_files_of};
 use super::meant::Meant;
-use super::outbox::batches;
+use super::outbox::{Position, batches};
 use super::reads::{mailbox_roles, system_label};
 use super::sending::Sending;
 use super::{Result, Writes};
@@ -86,6 +86,12 @@ impl Writes<'_> {
             }
         }
         for (message_ids, drafts) in batches(deleting.iter().cloned()) {
+            // The server may keep each of these as another draft, which isn't in Trash. This leaves
+            // a place for the move there (`draft_saved_as`), before the delete and what is saved
+            // after it.
+            for _ in &drafts {
+                self.take_position()?;
+            }
             let change = Change::DeleteForever {
                 message_ids,
                 drafts,
@@ -167,7 +173,7 @@ impl Writes<'_> {
         &self,
         mailbox_id: Uuid,
         message_id: Uuid,
-        position: super::Position,
+        position: Position,
     ) -> Result<bool> {
         Ok(self
             .tx

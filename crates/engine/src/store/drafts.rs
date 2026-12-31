@@ -12,7 +12,7 @@ use posthouse_protocol::{
     Action, Change, LabelRole, MAX_RAW_BYTES, Message, SavedAs, SavedBecause,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -1354,6 +1354,9 @@ impl Writes<'_> {
         let mut sends = Vec::new();
         // What the save was written from, which the server's Message doesn't say any more.
         let mut outdated: Option<String> = None;
+        let trash = system_label(self.tx, mailbox_id, LabelRole::Trash)?;
+        // Whether what waits puts `new` in Trash. The server kept it under Drafts alone.
+        let mut is_binned = false;
         for (position, chosen, action) in named {
             let mut action: Action = serde_json::from_str(&action)?;
             let is_for_new = match &action.change {
@@ -1429,6 +1432,11 @@ impl Writes<'_> {
                 | Change::RenameLabel { .. }
                 | Change::DeleteLabel { .. } => {}
             }
+            if let Change::ChangeLabels { add, remove, .. } = &action.change
+                && let Some(trash) = trash
+            {
+                is_binned = add.contains(&trash) || (is_binned && !remove.contains(&trash));
+            }
             self.tx
                 .prepare_cached("UPDATE outbox SET action = ?2 WHERE position = ?1")?
                 .execute(params![position, serde_json::to_string(&action)?])?;
@@ -1439,6 +1447,20 @@ impl Writes<'_> {
                          WHERE position = ?1 AND message_id = ?2"
                     ))?
                     .execute(params![position, old, new])?;
+            }
+            if let Change::DeleteForever { drafts, .. } = &mut action.change
+                && let Some(trash) = trash.filter(|_| !is_binned)
+                && let Some(raw) = drafts.remove(&new)
+            {
+                // The person saw this text in Trash, but only because the draft it was saved in was
+                // there. `delete_meant` left a place for this.
+                let binning = Change::ChangeLabels {
+                    message_ids: vec![new],
+                    add: vec![trash],
+                    remove: vec![],
+                    drafts: BTreeMap::from([(new, raw)]),
+                };
+                self.queue_between(mailbox_id, first, position, binning)?;
             }
         }
         self.move_texts(mailbox_id, old, new, &raws)?;
