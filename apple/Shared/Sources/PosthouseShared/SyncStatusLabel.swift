@@ -7,37 +7,36 @@ extension SyncStatus {
     /// redraw due exactly this long before the retry says "soon".
     public static let retrySoonWindow: TimeInterval = 60
 
-    /// The line at the foot of the sidebar. It never shows a failure's
-    /// reason, which is for the logs.
-    public func label(
+    /// The line at the foot of the sidebar, which has room for only a few
+    /// words. It never shows a failure's reason, which is for the logs.
+    public var label: String {
+        switch self {
+        case .idle: "Up to date"
+        case .syncing: "Syncing…"
+        case .connecting: "Connecting…"
+        case .offline: "Offline"
+        case .draftsWaiting: "Mail waiting"
+        case .upgradeRequired: "Update Posthouse to keep syncing"
+        case .failing: "Can’t sync right now"
+        }
+    }
+
+    /// More about the status, for the line's tooltip and VoiceOver, if there
+    /// is more to say.
+    public func detail(
         now: Date = .now,
         timeZone: TimeZone = .current,
         locale: Locale = .current
-    ) -> String {
-        switch self {
-        case .idle:
-            return "Up to date"
-        case .syncing:
-            return "Syncing…"
-        case .connecting:
-            return "Connecting…"
-        case .offline(let retryAt):
-            return "Offline, retrying \(retry(retryAt))"
-        case .draftsWaiting(let retryAt):
-            return "Mail waiting, retrying \(retry(retryAt))"
-        case .upgradeRequired:
-            return "Update Posthouse to keep syncing"
-        case .failing:
-            return "Can’t sync right now"
+    ) -> String? {
+        if self == .upgradeRequired {
+            return "This version of Posthouse is too old for the server."
         }
-
-        func retry(_ retryAt: Date) -> String {
-            if retryAt.timeIntervalSince(now) <= Self.retrySoonWindow { return "soon" }
-            var style = Date.FormatStyle(date: .omitted, time: .shortened)
-            style.timeZone = timeZone
-            style.locale = locale
-            return "at \(retryAt.formatted(style))"
-        }
+        guard let retryAt else { return nil }
+        if retryAt.timeIntervalSince(now) <= Self.retrySoonWindow { return "Retrying soon." }
+        var style = Date.FormatStyle(date: .omitted, time: .shortened)
+        style.timeZone = timeZone
+        style.locale = locale
+        return "Retrying at \(retryAt.formatted(style))."
     }
 
     /// When the engine tries again, if it is waiting to.

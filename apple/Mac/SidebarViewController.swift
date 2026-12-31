@@ -526,42 +526,45 @@ final class LabelCell: NSTableCellView {
 /// One quiet line saying what syncing is doing. Never an alert.
 struct SyncStatusFooter: View {
     let session: Session
+    /// When the clock, not the status, last changed what this says.
+    @State private var changedAt = Date.distantPast
 
     var body: some View {
+        let label = session.status.label
+        let detail = session.status.detail(now: max(changedAt, .now))
         HStack(spacing: 6) {
             icon
                 .frame(width: 14, height: 14)
-            // The label changes with the clock as well as the status, so it
-            // redraws when a retry comes within a minute and turns to "soon".
-            // Each retry time gets a timeline of its own, since a new
-            // schedule isn't promised to replace one already running.
-            TimelineView(.explicit(labelChanges)) { context in
-                // The redraw's own date, or the clock if that is later, so
-                // a redraw that runs early still sees the time it is for.
-                let label = session.status.label(now: max(context.date, .now))
-                Text(label)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .contentTransition(.opacity)
-                    .animation(.default, value: label)
-            }
-            .id(labelChanges)
+            Text(label)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .contentTransition(.opacity)
+                .animation(.default, value: label)
             Spacer(minLength: 0)
         }
         .font(.caption)
         .foregroundStyle(.secondary)
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .help(help)
-        .accessibilityElement(children: .combine)
+        .help(detail ?? "")
+        // Read out whole, rather than with the tooltip as a hint, which can be turned off.
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([label, detail].compactMap(\.self).joined(separator: ". "))
         .animation(.default, value: session.status)
+        .task(id: session.status.retryAt) { await changeOnceSoon() }
     }
 
-    /// When the label would read differently with no new status: a retry's
-    /// time gives way to "soon" a minute before it.
-    private var labelChanges: [Date] {
-        guard let retryAt = session.status.retryAt else { return [] }
-        return [retryAt.addingTimeInterval(-SyncStatus.retrySoonWindow)]
+    /// Says the detail again once it reads differently with no new status: a
+    /// retry's time gives way to "soon" a minute before it.
+    private func changeOnceSoon() async {
+        guard let retryAt = session.status.retryAt else { return }
+        let soon = retryAt.addingTimeInterval(-SyncStatus.retrySoonWindow)
+        guard soon > .now else { return }
+        // Again, if the clock was put back meanwhile.
+        while soon > .now {
+            do { try await Task.sleep(for: .seconds(soon.timeIntervalSinceNow)) } catch { return }
+        }
+        changedAt = soon
     }
 
     @ViewBuilder private var icon: some View {
@@ -576,15 +579,6 @@ struct SyncStatusFooter: View {
             Image(systemName: "arrow.down.circle")
         case .failing, .draftsWaiting:
             Image(systemName: "exclamationmark.triangle")
-        }
-    }
-
-    private var help: String {
-        switch session.status {
-        case .upgradeRequired:
-            "This version of Posthouse is too old for the server."
-        default:
-            ""
         }
     }
 }
